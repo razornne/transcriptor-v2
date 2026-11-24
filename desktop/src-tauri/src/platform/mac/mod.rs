@@ -18,3 +18,8 @@ pub fn config_base() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     home.join("Library").join("Application Support").join("io.skriptly.desktop")
 }
+
+/// Окно в фокусе: (путь к exe, заголовок). На Mac — NSWorkspace.frontmostApplication; пока нет.
+pub fn foreground_app() -> Option<(String, String)> {
+    None
+}

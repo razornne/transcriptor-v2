@@ -53,6 +53,16 @@ def test_context_builder():
     assert ctx == {"terms": ["HubSpot", "CRM"], "text": "Porada o marketingu"}
 
 
+def test_dictation_context_has_general_and_dedupes_terms():
+    from soniox import DICTATION_BASE_TERMS, DICTATION_GENERAL
+
+    ctx = build_context(["skriptly", "Олег"] + DICTATION_BASE_TERMS, None, DICTATION_GENERAL)
+    assert ctx["general"] == DICTATION_GENERAL
+    assert ctx["terms"][:2] == ["skriptly", "Олег"]  # личный словарь первым, его написание главнее
+    assert "Skriptly" not in ctx["terms"] and "Wispr Flow" in ctx["terms"]
+    assert "text" not in ctx
+
+
 def test_context_stays_under_soniox_limit():
     ctx = build_context([f"term{i}-" + "x" * 250 for i in range(100)], "y" * 20000)
     size = sum(len(t) for t in ctx["terms"]) + len(ctx["text"])

@@ -151,9 +151,10 @@ pub async fn learn(state: &AppState, original: &str, edited: &str, language: &st
     Ok(pairs)
 }
 
-pub async fn cleanup(state: &AppState, text: &str, language: &str) -> String {
-    let res = post(state, "/api/dictation/cleanup", json!({ "text": text, "language": language }),
-                   Duration::from_secs(6)).await;
+pub async fn cleanup(state: &AppState, text: &str, language: &str, app: Option<&str>) -> String {
+    let res = post(state, "/api/dictation/cleanup",
+                   json!({ "text": text, "language": language, "app": app.unwrap_or("") }),
+                   Duration::from_secs(9)).await;
     match res {
         Ok(r) if r.status().is_success() => r
             .json::<Value>()

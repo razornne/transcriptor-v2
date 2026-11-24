@@ -12,7 +12,8 @@ import re
 import time
 
 API = "https://api.soniox.com/v1"
-MODEL_ASYNC = "stt-async-v5"
+# v6 (2026-11-03): точнее v5, API тот же; v5 Soniox убирает 2026-12-15.
+MODEL_ASYNC = "stt-async-v6"
 MAX_DURATION_S = 300 * 60  # лимит Soniox на файл
 
 _SERVICE = re.compile(r"^<.+>$")  # служебные токены (<end>, <fin>)
@@ -114,7 +115,7 @@ def transcribe(api_key: str, audio_path: str, language: str | None, diarize: boo
                 pass
 
 
-MODEL_RT = "stt-rt-v5"
+MODEL_RT = "stt-rt-v6"
 MAX_RT_SESSION_S = 18000  # потолок Soniox для max_session_duration_seconds
 
 
@@ -139,16 +140,33 @@ def create_temporary_key(api_key: str, client_reference_id: str, max_session_s: 
     return {"api_key": data["api_key"], "expires_at": data.get("expires_at")}
 
 
-def build_context(terms: list[str] | None, text: str | None) -> dict | None:
-    """Личный словарь → context.terms, поле «Context» юзера → context.text.
+# Диктовка: общие для всех подсказки Soniox. На tests/eval_dictation.py (rt-v6) контекст
+# general+terms дал WER 5.3% → 3.3% и термины 54 → 59/66: без него «Wispr Flow» → «WhisperFlow».
+# Только то, что реально часто диктуют и что модель пишет неверно; личный словарь идёт первым.
+DICTATION_BASE_TERMS = [
+    "Skriptly", "Claude", "Claude Code", "ChatGPT", "OpenAI", "Gemini", "Cursor", "Wispr Flow", "Granola",
+    "Notion", "Slack", "Telegram", "Figma", "GitHub", "Vercel", "Supabase", "Stripe", "Next.js", "TypeScript",
+]
+DICTATION_GENERAL = [
+    {"key": "task", "value": "Voice dictation: notes, messages, emails and prompts typed into apps"},
+]
+
+
+def build_context(terms: list[str] | None, text: str | None, general: list[dict] | None = None) -> dict | None:
+    """Личный словарь → context.terms, поле «Context» юзера → context.text,
+    general — короткие пары key/value (домен, задача; Soniox советует 2–8).
     Лимит Soniox ~10k символов на весь context — режем с запасом."""
     ctx: dict = {}
+    if general:
+        ctx["general"] = [{"key": str(g["key"])[:40], "value": str(g["value"])[:200]} for g in general[:8]]
     clean_terms: list[str] = []
+    seen: set[str] = set()
     budget = 3000  # символов на термины: вместе с text гарантированно ниже лимита Soniox
     for t in terms or []:
         t = (t or "").strip()[:80]
-        if t and len(clean_terms) < 100 and budget - len(t) >= 0:
+        if t and t.lower() not in seen and len(clean_terms) < 100 and budget - len(t) >= 0:
             clean_terms.append(t)
+            seen.add(t.lower())
             budget -= len(t) + 2
     if clean_terms:
         ctx["terms"] = clean_terms

@@ -8,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 /// Сколько ждём финальные токены после конца аудио.
@@ -29,14 +30,19 @@ pub async fn run(
     mut audio: UnboundedReceiver<Vec<i16>>,
     on_text: impl Fn(&str, &str),
 ) -> Result<Result_, String> {
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(SONIOX_WS))
+    // Ключ — заголовком при подключении: `api_key` в первом сообщении Soniox с 2027-01-15 не примет.
+    let mut req = SONIOX_WS.into_client_request().map_err(|e| e.to_string())?;
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", token.api_key).parse().map_err(|_| "bad api key".to_string())?,
+    );
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req))
         .await
         .map_err(|_| "connection timed out".to_string())?
         .map_err(|e| format!("connection failed: {e}"))?;
     let (mut tx, mut rx) = ws.split();
 
     let mut cfg = json!({
-        "api_key": token.api_key,
         "model": token.model,
         "audio_format": "pcm_s16le",
         "sample_rate": sample_rate,
@@ -128,7 +134,7 @@ mod tests {
         let pcm = std::fs::read(std::env::var("SKRIPTLY_TEST_PCM").expect("SKRIPTLY_TEST_PCM")).unwrap();
         let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
         let token = LiveToken {
-            api_key: key, model: "stt-rt-v5".into(), language_hints: vec![], context: None,
+            api_key: key, model: "stt-rt-v6".into(), language_hints: vec![], context: None,
             fetched: None, language: String::new(),
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

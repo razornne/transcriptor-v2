@@ -24,6 +24,7 @@ mod recorder;
 mod state;
 mod stt;
 mod store;
+mod target_app;
 mod updater;
 
 use serde_json::{json, Value};

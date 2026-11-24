@@ -61,6 +61,8 @@ struct Active {
     stt: JoinHandle<Result<stt::Result_, String>>,
     meter: JoinHandle<()>,
     started: Instant,
+    /// Куда вставим текст (приложение в фокусе на старте) — подсказка чистке.
+    target: Option<String>,
 }
 
 enum Internal {
@@ -244,8 +246,13 @@ async fn start(app: &AppHandle, state: &Arc<AppState>, opened: Opened) -> Result
             overlay::level(&a, f32::from_bits(level.load(Ordering::Relaxed)));
         }
     });
-    crate::log!("[dictation] start mic='{}' rate={rate} instant={}", capture.device, mic::is_warm());
-    Ok(Active { capture: Some(capture), stt, meter, started: Instant::now() })
+    // Плашка окно не активирует — в фокусе всё ещё приложение, куда пойдёт текст.
+    let target = crate::target_app::current();
+    crate::log!(
+        "[dictation] start mic='{}' rate={rate} instant={} languages={:?} polish={} app={:?}",
+        capture.device, mic::is_warm(), settings.languages, settings.cleanup, target
+    );
+    Ok(Active { capture: Some(capture), stt, meter, started: Instant::now(), target })
 }
 
 fn cancel(app: &AppHandle, active: Option<Active>) {
@@ -308,7 +315,9 @@ fn finish(
                 let mut text = r.text.clone();
                 if settings.cleanup && text.split_whitespace().count() >= 3 {
                     overlay::emit(&app, "polishing", &text, "");
-                    text = api::cleanup(&state, &text, &settings.language).await;
+                    let t_clean = Instant::now();
+                    text = api::cleanup(&state, &text, &settings.language, a.target.as_deref()).await;
+                    crate::log!("[dictation] polish took {} ms", t_clean.elapsed().as_millis());
                 }
                 *state.last_text.lock().unwrap() = text.clone();
                 let to_paste = text.clone();
