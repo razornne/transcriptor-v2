@@ -16,11 +16,11 @@ v1 (`C:\projects\transcriptor\`) — старая Railway-версия на Open
 |---|---|
 | Транскрипция записей | **Soniox batch** (`transcribe_soniox`, CPU). Стерео (веб/приложение) → 2 дорожки: микрофон = SPEAKER_00, звонок с диаризацией. GPU `Transcriptor` (Whisper+pyannote) — только Privacy Mode и записи > 295 мин |
 | Спикеры | Если задано Speakers — переразметка по голосу (`speakers.py` + `SpeakerEmbedder`, k-means ровно на k). Без Speakers — метки Soniox |
-| Коррекция | Gemini 2.5 Flash, один вызов на запись (ответ ≤ 16k токенов — на часовых звонках хвост не правится) |
-| Саммари / actions | GPT-6 Luna (`openai_generate`), фоллбэк Gemini 2.5 Pro |
-| Заголовки | **LLM выключен** (`TITLE_GENERATION=off`) — первые слова, юзер переименует |
+| Коррекция | OpenAI `gpt-5.4-mini` (настройка `OPENAI_CORRECTION_MODEL`). При сбое Soniox сохраняет исходный текст |
+| Саммари / actions | GPT-6 Luna (`openai_generate`) |
+| Заголовки и подсказки имён | OpenAI `gpt-5.4-mini`. Заголовки можно отключить через `TITLE_LLM=off` |
 | Живой транскрипт в вебе | **Выключен** (`FEATURE_LIVE_TRANSCRIPT=false`, env `LIVE_TRANSCRIPT` off) |
-| Диктовка | Приложение для Windows `desktop/` (Tauri): Soniox **stt-rt-v6** напрямую по временному ключу (+ контекст: задача и базовые термины), чистка **gpt-5.4-mini** (запасная — Gemini) со списками и правкой брендов, словарь общий с вебом. См. «Качество диктовки (2026-11-24)» |
+| Диктовка | Windows `desktop/` (Tauri): Soniox **stt-rt-v6** напрямую по временному ключу. В новых настройках AI-правка выключена. При включении приложение даёт **gpt-5.4-mini** до 2 секунд и при сбое вставляет исходный текст. Словарь общий с вебом |
 | Запись созвонов | Веб (стерео через вкладку) **и** приложение (микрофон + WASAPI loopback) → тот же `/api/transcribe`. Веб — временно, пока нет macOS-приложения |
 | Себестоимость | Час звонка ≈ $0.30, загруженный файл ≈ $0.20, 1 000 слов диктовки ≈ $0.03. Калькулятор: https://claude.ai/artifact/7MdjcE6qfMZ7pVed1wV5TF |
 | Тарифы (v2, 2026-09-25) | **Free** 60 мин звонков + спикеры, без AI, 1 ч диктовки · **Pro** $12 ($9 за год) / 249 ₴ (2 390 ₴ за год): 600 мин, AI, диктовка «без лимита» (скрытый предел 10 ч) · **Team** $14 ($11) / 229 ₴ (2 190 ₴) за место: **общий пул** 600 мин × мест на воркспейс. **Max и Privacy Mode убраны** (Privacy Mode выключен пустым `PRIVACY_MODE_ALLOWED_PLANS`, код оставлен). Лимиты — `PLAN_LIMITS` + `_usage()` в app.py, тесты `tests/test_plans.py` |
@@ -294,7 +294,8 @@ modal deploy modal_app.py
 # Frontend (Vercel) автоматом при git push в main
 
 # Modal Secrets разбиты на несколько небольших, привязанных к flask_app:
-#   • transcriptor-secrets — основные (HF, Supabase, Gemini)
+#   • transcriptor-secrets — основные (HF, Supabase)
+#   • openai-secrets       — OPENAI_API_KEY для текстовых AI-функций
 #   • notion-secrets       — Notion OAuth client_id + secret
 #   • admin-secrets        — Telegram bot token + chat_id + ADMIN_EMAILS
 #   • stripe-secrets       — live Stripe key, webhook secret, 6 price IDs

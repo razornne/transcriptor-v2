@@ -1,7 +1,7 @@
 """Side-by-side саммари разных LLM на одном транскрипте тем же промптом, что в проде.
 
 Запуск:  python tests/compare_summaries.py eval_set/archive_uk_upload.json [--template summary]
-Модели: Gemini 2.5 Pro (задеплоенный gemini_generate на Modal), GPT-6 Sol, GPT-6 Luna
+Модели: GPT-6 Sol, GPT-6 Luna
 (OPENAI_API_KEY из .env). Пишет eval_set/summaries_<template>.json: текст, время, токены, $.
 """
 import argparse
@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from score_stt import ENV  # noqa: E402
 
 # $ за 1M токенов (input, output), стандартный тариф, короткий контекст — 2026-09
-PRICES = {"gemini-2.5-pro": (1.25, 10.0), "gpt-6-sol": (2.0, 10.0), "gpt-6-luna": (0.10, 0.50)}
+PRICES = {"gpt-6-sol": (2.0, 10.0), "gpt-6-luna": (0.10, 0.50)}
 
 
 def prod_prompt_builder():
@@ -36,22 +36,12 @@ def prod_prompt_builder():
     return ns
 
 
-def gemini(prompt: str) -> dict:
-    import modal
-
-    t0 = time.time()
-    text = modal.Function.from_name("transcriptor-v2", "gemini_generate").remote(prompt)
-    # Токены Gemini функция не возвращает — оценка: ~3.5 симв/токен вход (смешанный текст), ~2 выход (кириллица)
-    return {"text": text, "wall_s": time.time() - t0,
-            "in_tokens": int(len(prompt) / 3.5), "out_tokens": int(len(text) / 2), "tokens_estimated": True}
-
-
 def openai_model(model: str):
     def call(prompt: str) -> dict:
         t0 = time.time()
         r = requests.post("https://api.openai.com/v1/responses", timeout=600,
                           headers={"Authorization": f"Bearer {ENV['OPENAI_API_KEY']}"},
-                          json={"model": model, "input": prompt, "max_output_tokens": 32768})
+                          json={"model": model, "input": prompt, "max_output_tokens": 32768, "store": False})
         if not r.ok:
             raise RuntimeError(f"{model} {r.status_code}: {r.text[:300]}")
         data = r.json()
@@ -63,7 +53,7 @@ def openai_model(model: str):
     return call
 
 
-MODELS = {"gemini-2.5-pro": gemini, "gpt-6-sol": openai_model("gpt-6-sol"), "gpt-6-luna": openai_model("gpt-6-luna")}
+MODELS = {model: openai_model(model) for model in PRICES}
 
 
 if __name__ == "__main__":

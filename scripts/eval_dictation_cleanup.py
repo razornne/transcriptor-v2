@@ -3,8 +3,8 @@
 Промпт и вызов импортируются из app.py — мерим ровно то, что уйдёт в прод.
   OpenAI-модели (ключ OPENAI_API_KEY в .env) — локально:
     venv/Scripts/python scripts/eval_dictation_cleanup.py --models gpt-4.1-mini,gpt-5.4-mini
-  Gemini (ключ только в Modal-секрете) — через Modal:
-    modal run scripts/eval_dictation_cleanup.py --models gemini-2.5-flash --out eval_set/dictation/cleanup.json
+  Ключ из Modal-секрета:
+    modal run scripts/eval_dictation_cleanup.py --models gpt-5.4-mini --out eval_set/dictation/cleanup.json
     modal run scripts/eval_dictation_cleanup.py --list-models
 
 Кейсы: tests/dictation_cleanup_cases.json — [{name, raw, app?, expect?}]. expect — заметки для
@@ -23,7 +23,7 @@ app = modal.App("skriptly-eval-dictation-cleanup")
 image = (modal.Image.debian_slim(python_version="3.11")  # как web_image в modal_app.py
          .pip_install("flask", "flask-cors", "python-dotenv", "requests", "pyjwt[crypto]", "stripe>=12", "boto3",
                       "modal")
-         .add_local_python_source("app", "soniox", "speaker_names", "vocab_learn"))
+         .add_local_python_source("app", "soniox", "speaker_names", "vocab_learn", "openai_text"))
 
 
 def cleanup_all(cases: list[dict], models: list[str]) -> list[dict]:
@@ -48,16 +48,15 @@ def cleanup_all(cases: list[dict], models: list[str]) -> list[dict]:
     return out
 
 
-@app.function(image=image, secrets=[modal.Secret.from_name("transcriptor-secrets"),
-                                    modal.Secret.from_name("openai-secrets")], timeout=900)
+@app.function(image=image, secrets=[modal.Secret.from_name("openai-secrets")], timeout=900)
 def run(cases: list[dict], models: list[str], list_models: bool = False) -> dict:
     import requests
 
     if list_models:
-        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
-                         params={"key": os.environ["GEMINI_API_KEY"].strip(), "pageSize": 200}, timeout=30)
-        return {"models": [m["name"] for m in r.json().get("models", [])
-                           if "generateContent" in m.get("supportedGenerationMethods", [])]}
+        r = requests.get("https://api.openai.com/v1/models", timeout=30,
+                         headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY'].strip()}"})
+        r.raise_for_status()
+        return {"models": sorted(m["id"] for m in r.json().get("data", []) if m["id"].startswith("gpt-"))}
     return {"results": cleanup_all(cases, models)}
 
 
@@ -79,7 +78,7 @@ def report(results: list[dict], out: str) -> None:
 
 
 @app.local_entrypoint()
-def main(models: str = "gemini-2.5-flash", out: str = "", list_models: bool = False,
+def main(models: str = "gpt-5.4-mini", out: str = "", list_models: bool = False,
          cases: str = "tests/dictation_cleanup_cases.json", only: str = ""):
     res = run.remote(load_cases(cases, only), models.split(","), list_models)
     if list_models:
@@ -93,7 +92,7 @@ if __name__ == "__main__":
 
     sys.path.insert(0, str(ROOT))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--models", default="gpt-4.1-mini")
+    ap.add_argument("--models", default="gpt-5.4-mini")
     ap.add_argument("--out", default="")
     ap.add_argument("--cases", default="tests/dictation_cleanup_cases.json")
     ap.add_argument("--only", default="")

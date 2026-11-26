@@ -246,6 +246,18 @@ type TranscribeOpts = {
   source?: "record" | "upload";
 };
 
+type TranscribeResult = {
+  segments: Segment[];
+  channelMode?: string;
+};
+
+function transcriptionResult(result: Record<string, unknown>): TranscribeResult {
+  return {
+    segments: (result.segments as Segment[]) || [],
+    channelMode: typeof result.channel_mode === "string" ? result.channel_mode : undefined,
+  };
+}
+
 // Files above this threshold are uploaded to Supabase Storage first so that
 // the raw bytes never pass through Modal's ~250MB request body limit (ISS-11).
 const LARGE_FILE_THRESHOLD = 200 * 1024 * 1024; // 200 MB
@@ -282,7 +294,7 @@ async function transcribeLarge(
   o: TranscribeOpts,
   onProgress?: (p: JobProgress) => void,
   cancel?: CancelToken,
-): Promise<Segment[]> {
+): Promise<TranscribeResult> {
   const user = await getSessionUser();
   if (!user?.id) throw new Error("Not authenticated — cannot upload large file.");
 
@@ -320,7 +332,7 @@ async function transcribeLarge(
     const jobId = await submitJob(`${API_BASE}/api/transcribe`, fd);
     const maxWait = o.durationSec > 1800 ? 120 * 60 * 1000 : 22 * 60 * 1000;
     const result = await pollJob(jobId, onProgress, maxWait, cancel);
-    return (result.segments as Segment[]) || [];
+    return transcriptionResult(result);
   } finally {
     // 5. Always clean up the storage file (best-effort)
     try {
@@ -334,7 +346,7 @@ export async function transcribe(
   o: TranscribeOpts,
   onProgress?: (p: JobProgress) => void,
   cancel?: CancelToken,
-): Promise<Segment[]> {
+): Promise<TranscribeResult> {
   // Route large files through Supabase Storage to bypass Modal's body size limit
   if (blob.size > LARGE_FILE_THRESHOLD) {
     return transcribeLarge(blob, o, onProgress, cancel);
@@ -352,7 +364,7 @@ export async function transcribe(
   const jobId = await submitJob(`${API_BASE}/api/transcribe`, fd);
   const maxWait = o.durationSec > 1800 ? 120 * 60 * 1000 : 22 * 60 * 1000;
   const result = await pollJob(jobId, onProgress, maxWait, cancel);
-  return (result.segments as Segment[]) || [];
+  return transcriptionResult(result);
 }
 
 export async function generate(

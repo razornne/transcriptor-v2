@@ -137,7 +137,7 @@ admin_secret = modal.Secret.from_name("admin-secrets", required_keys=[
 ])
 # Soniox — основной STT (batch), см. transcribe_soniox.
 soniox_secret = modal.Secret.from_name("soniox-secrets", required_keys=["SONIOX_API_KEY"])
-# OpenAI — саммари/action items (GPT-6 Luna, fallback на Gemini).
+# OpenAI — коррекция текста, заголовки, имена спикеров, саммари и задачи.
 openai_secret = modal.Secret.from_name("openai-secrets", required_keys=["OPENAI_API_KEY"])
 # Cloudflare R2 (S3 API) — архив аудио всех записей для работы над ошибками.
 r2_secret = modal.Secret.from_name("r2-secrets", required_keys=[
@@ -183,7 +183,7 @@ image = (
         "requests",
     )
     # Локальные модули с чистой Python-логикой без GPU-deps
-    .add_local_python_source("merger", "channels")
+    .add_local_python_source("merger", "channels", "openai_text")
 )
 
 # Отдельный лёгкий image для Flask-обёртки (без torch/CUDA) — экономит cold start.
@@ -199,7 +199,7 @@ web_image = (
         "stripe>=12",  # API 2025-03-31.basil+ — нужна для managed_payments в Checkout
         "boto3",  # S3 API клиента для архива записей в Cloudflare R2
     )
-    .add_local_python_source("app", "soniox", "speaker_names", "vocab_learn")  # soniox — ключи живого транскрипта; speaker_names — подсказки имён
+    .add_local_python_source("app", "soniox", "speaker_names", "vocab_learn", "openai_text")  # soniox — ключи живого транскрипта; speaker_names — подсказки имён
     # Cutover (2026-06-14): фронт переехал на Next.js /app, GET / теперь 301-редирект.
     # templates/index.html заархивирован в legacy/ — Flask его больше не рендерит,
     # поэтому каталог templates/ не монтируется (его и нет в корне).
@@ -221,12 +221,12 @@ orchestrator_image = (
 )
 
 # CPU-образ основного STT-пути через Soniox: ffmpeg (каналы/кодирование),
-# numpy/soundfile (детектор каналов), requests (Soniox + Gemini-коррекция).
+# numpy/soundfile (детектор каналов), requests (Soniox + OpenAI-коррекция).
 soniox_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("ffmpeg")
     .pip_install("soundfile", "numpy", "requests")
-    .add_local_python_source("merger", "channels", "soniox", "speakers", "silence_trim", "vocab_learn")
+    .add_local_python_source("merger", "channels", "soniox", "speakers", "silence_trim", "vocab_learn", "openai_text")
 )
 
 # CPU-образ голосовых эмбеддингов для переразметки спикеров Soniox (speakers.py).
@@ -289,7 +289,7 @@ _PREPROC_AF = ("highpass=f=80,lowpass=f=12000,anlmdn,loudnorm=I=-16:TP=-1.5:LRA=
 
 
 def _merge_same_speaker(segments: list[dict]) -> list[dict]:
-    """Склеивает соседние сегменты одного спикера (после boundary-fix Gemini)."""
+    """Склеивает соседние сегменты одного спикера (после boundary-fix OpenAI)."""
     out: list[dict] = []
     for seg in segments:
         if out and out[-1]["speaker"] == seg["speaker"]:
@@ -511,15 +511,7 @@ _CORRECTION_INSTRUCTIONS: dict[str, str] = {
 # повторяющемся контенте — Whisper зацикливается и начинает выдумывать (ISS-9).
 HALLUCINATION_SILENCE_S = float(os.environ.get("HALLUCINATION_SILENCE_S", "2.0"))
 
-# Gemini correction model. Flash дешёвый и быстрый — дефолт для всех.
-# Pro даёт лучшее качество на длинных контекстах — можно включать для Max
-# юзеров (override через env CORRECTION_MODEL=gemini-2.5-pro).
-GEMINI_CORRECTION_MODEL = os.environ.get("CORRECTION_MODEL", "gemini-2.5-flash")
-
-
-# ── STT-коррекция через Gemini (без GPU) ─────────────────────────
-# Модульные функции: их зовут и GPU-пайплайн (Transcriptor), и CPU-путь
-# Soniox (transcribe_soniox). Qwen-фоллбэк остаётся методом Transcriptor.
+# STT-коррекция через OpenAI для Soniox и резервного Whisper-пайплайна.
 
 def _vocab_is_interesting(w: str) -> bool:
     """Слово достойно словаря: аббревиатура (2+ CAPS, в т.ч. 2-буквенная
@@ -537,7 +529,7 @@ def _extract_vocab_pairs(orig_text: str, corrected_text: str) -> list[dict]:
 
     В отличие от _extract_vocab_terms (только правая форма), сохраняем ЧТО
     именно было заменено: "пожика" → "по ЖК". Пары идут в персональный
-    словарь и потом подаются Gemini как "known corrections" при будущей
+    словарь и потом подаются OpenAI как "known corrections" при будущей
     коррекции. Выравнивание — difflib по словам; берём replace-блоки, где в
     правой части есть "интересный" термин.
     """
@@ -580,24 +572,23 @@ def _extract_vocab_pairs(orig_text: str, corrected_text: str) -> list[dict]:
             pairs.append({"wrong": wrong, "right": right})
     return pairs
 
-def _gemini_correct_segments(segments: list[dict], language: str | None,
+def _openai_correct_segments(segments: list[dict], language: str | None,
                              correction_hints: str = "",
                              speakers_fixed: bool = False) -> tuple[list[dict], list[dict]] | None:
-    """Gemini-based correction с boundary-fix capability.
+    """Коррекция текста и границ реплик через OpenAI.
 
-    Передаём весь транскрипт с метками спикеров. Gemini может:
+    Передаём весь транскрипт с метками спикеров. модель может:
     - исправить STT-ошибки используя знание мира (рдух → ADHD)
     - переместить 1-3 слова в начале/конце реплики на соседнего
       спикера если грамматика явно указывает на pyannote-ошибку
     Возвращает обновлённые segments или None если ничего не вышло.
     """
-    import requests
+    from openai_text import QUICK_MODEL, quick_text
 
-    api_key = os.environ["GEMINI_API_KEY"].strip()
     instruction = _CORRECTION_INSTRUCTIONS.get(language or "", _CORRECTION_INSTRUCTIONS["en"])
 
     # Персональные known corrections юзера (wrong → right из его прошлых
-    # правок). Gemini применяет их контекстно, не слепой заменой.
+    # правок). Модель применяет их контекстно, не слепой заменой.
     hints_block = ""
     if correction_hints:
         hints_block = (
@@ -648,45 +639,8 @@ def _gemini_correct_segments(segments: list[dict], language: str | None,
         "OUTPUT (numbered lines only, no preamble):"
     )
 
-    endpoint = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_CORRECTION_MODEL}:generateContent"
-    )
-    # Cyrillic ≈ 1.5 chars/token → output ≈ len(lines_in)/1.5 tokens.
-    # Old formula (× 2) assumed ASCII (4 chars/token) and overshot 3×, causing
-    # 30k-token requests on medium transcripts → Gemini at ~100 tok/s →
-    # exceeded the 180s timeout → silent fallback to Qwen (3.5min total).
-    # thinkingBudget=0: correction is a character-substitution task, not
-    # reasoning — adaptive thinking only adds latency, no quality benefit.
-    max_out = min(16000, max(2000, len(lines_in)))
-    body = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.1,
-            "maxOutputTokens": max_out,
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-    }
-
-    try:
-        resp = requests.post(endpoint, params={"key": api_key}, json=body, timeout=240)
-    except requests.RequestException as e:
-        print(f"[modal] gemini request error: {e}", flush=True)
-        return None
-
-    if resp.status_code != 200:
-        print(f"[modal] gemini {resp.status_code}: {resp.text[:200]}", flush=True)
-        return None
-
-    data = resp.json()
-    candidates = data.get("candidates") or []
-    if not candidates:
-        print(f"[modal] gemini: no candidates ({data.get('promptFeedback')})", flush=True)
-        return None
-    parts = (candidates[0].get("content") or {}).get("parts") or []
-    raw = "".join(p.get("text", "") for p in parts).strip()
-    if not raw:
-        return None
+    model = os.environ.get("OPENAI_CORRECTION_MODEL") or QUICK_MODEL
+    raw = quick_text(prompt, model, timeout=240, max_output_tokens=min(16000, max(2000, len(lines_in))))
 
     # Parse: same format "N. [SPEAKER_XX] text"
     parsed: dict[int, tuple[str, str]] = {}
@@ -701,11 +655,11 @@ def _gemini_correct_segments(segments: list[dict], language: str | None,
         if 0 <= idx < len(segments):
             parsed[idx] = (speaker, text)
 
-    # Coverage check — если Gemini вернул меньше 70% строк, что-то пошло
+    # Coverage check — если OpenAI вернул меньше 70% строк, что-то пошло
     # не так, лучше вообще не применять (избегаем частичной коррекции).
     coverage = len(parsed) / max(len(segments), 1)
     if coverage < 0.7:
-        print(f"[modal] gemini parse coverage too low: {coverage:.0%}", flush=True)
+        print(f"[modal] openai parse coverage too low: {coverage:.0%}", flush=True)
         return None
 
     # Apply corrections with safety checks
@@ -756,9 +710,9 @@ def _gemini_correct_segments(segments: list[dict], language: str | None,
             unique_vocab.append(p)
 
     print(
-        f"[modal] gemini corrected {changes_count} texts, "
+        f"[modal] openai corrected {changes_count} texts, "
         f"reassigned {speaker_changes} segments, "
-        f"vocab+{len(unique_vocab)} ({', '.join(p['right'] for p in unique_vocab[:8])}) "
+        f"vocab+{len(unique_vocab)} "
         f"(coverage {coverage:.0%})",
         flush=True,
     )
@@ -771,7 +725,7 @@ def _gemini_correct_segments(segments: list[dict], language: str | None,
     gpu="A10G",           # 24 GB VRAM: whisper(3) + pyannote(2) + aya-8b-4bit(5) ≈ 10 GB
     image=image,
     volumes={MODELS_DIR: volume},
-    secrets=[hf_secret],
+    secrets=[hf_secret, openai_secret],
     timeout=2400,                 # 40 мин макс: монолит до 30 мин аудио + запас
                                   # на best-quality (large-v3 ~3x медленнее turbo)
                                   # и на удлинённые чанки long-пайплайна
@@ -910,7 +864,7 @@ class Transcriptor:
         """Полный пайплайн: webm → whisper → pyannote → merge → LLM correction.
 
         privacy_mode=True forces correction through the local Qwen 7B path
-        (no Gemini API call). Set by Privacy Mode users on Max/Team plans.
+        (no OpenAI API call). Set by Privacy Mode users on Max/Team plans.
 
         Принимает сырой WebM/Opus blob, конвертирует через ffmpeg внутри.
         Возвращает dict:
@@ -1178,7 +1132,7 @@ class Transcriptor:
                 m["end"]     = float(m["end"])
                 m["speaker"] = str(m["speaker"])
 
-            # --- LLM correction (per-chunk; ~20мин транскрипт влезает в 1 Gemini-вызов) ---
+            # --- LLM correction (per-chunk; ~20мин транскрипт влезает в 1 OpenAI-вызов) ---
             merged, vocab_additions, corrections = self._correct_segments(
                 merged, language, privacy_mode=privacy_mode, correction_hints=correction_hints,
                 speakers_fixed=call_wav_bytes is not None,
@@ -1255,42 +1209,42 @@ class Transcriptor:
                                speakers_fixed: bool = False) -> tuple[list[dict], list[dict]]:
         """Главный correction pass.
 
-        privacy_mode=True skips the Gemini call entirely — falls back to
+        privacy_mode=True skips the OpenAI call entirely — falls back to
         local Qwen on the same GPU. No data leaves Modal infra.
 
         Возвращает (corrected_segments, vocab_additions).
-        vocab_additions — список терминов которые Gemini добавил при
+        vocab_additions — список терминов которые OpenAI добавил при
         коррекции (аббревиатуры, имена собственные). Используется для
         пополнения персонального словаря юзера в Supabase.
 
         Стратегия:
-        1. Пробуем Gemini 2.5 Flash — знание мира (ADHD, бренды, имена)
+        1. Пробуем OpenAI — знание мира (ADHD, бренды, имена)
            + контекст 2M токенов + boundary fix.
-        2. Если Gemini недоступен — фоллбэк на Qwen 7B на GPU.
+        2. Если OpenAI недоступен — фоллбэк на Qwen 7B на GPU.
            Qwen не даёт vocab additions (он только мелкие правки делает).
         """
         if not segments:
             return segments, []
 
-        # Privacy Mode — skip Gemini entirely, stay on-device
+        # Privacy Mode — skip OpenAI entirely, stay on-device
         if privacy_mode:
             return self._correct_segments_qwen(segments, language), []
 
-        # Try Gemini first if API key available
-        if os.environ.get("GEMINI_API_KEY", "").strip():
+        # Try OpenAI first if API key available
+        if os.environ.get("OPENAI_API_KEY", "").strip():
             try:
-                result = _gemini_correct_segments(segments, language, correction_hints,
+                result = _openai_correct_segments(segments, language, correction_hints,
                                                        speakers_fixed=speakers_fixed)
                 if result:
                     return result  # (segments, vocab_additions)
             except Exception as e:
-                print(f"[modal] gemini correction failed, falling back to qwen: {e}", flush=True)
+                print(f"[modal] openai correction failed, falling back to qwen: {e}", flush=True)
 
         return self._correct_segments_qwen(segments, language), []
 
     def _correct_segments_qwen(self, segments: list[dict], language: str | None) -> list[dict]:
         """Фоллбэк: локальный Qwen 7B (4-bit) на GPU. Используется когда
-        Gemini недоступен (нет ключа, сетевая ошибка, rate limit).
+        OpenAI недоступен (нет ключа, сетевая ошибка, rate limit).
         Без boundary-fix — только фонетика, в батчах по 60 строк.
         """
         instruction = _CORRECTION_INSTRUCTIONS.get(language or "", _CORRECTION_INSTRUCTIONS["en"])
@@ -1380,7 +1334,7 @@ class Transcriptor:
 #
 # Для записей > LONG_AUDIO_THRESHOLD_S (роутинг в app.py) монолитный
 # transcribe_full не подходит — 4ч обработки не влезут в таймаут, а один
-# Gemini-вызов на весь транскрипт упрётся в лимиты. Оркестратор режет аудио
+# OpenAI-вызов на весь транскрипт упрётся в лимиты. Оркестратор режет аудио
 # на ~20-мин чанки, обрабатывает их ПАРАЛЛЕЛЬНО на нескольких A10G
 # (Transcriptor.transcribe_chunk.spawn), глобально сшивает спикеров через
 # embedding-кластеризацию и стичит. Контракт ответа идентичен transcribe_full
@@ -1832,7 +1786,7 @@ def transcribe_long(
 
 # ── Lab models — side-by-side quality comparison ────────────────
 # Candidates for Privacy Mode (Max + Team gated feature) where we replace
-# Gemini with a fully self-hosted LLM on Modal GPU. Each class loads ONE
+# OpenAI with a fully self-hosted LLM on Modal GPU. Each class loads ONE
 # model and exposes a generic .generate(prompt) method so the comparison
 # endpoint can hit them with identical prompts.
 #
@@ -2092,98 +2046,9 @@ class LabGPTOSS20B:
         )
 
 
-# ── External LLM (Gemini) ────────────────────────────────────────
-#
-# Лёгкая CPU-функция: тянет Gemini 2.5 Pro для длинных аналитических
-# задач (summary / action items). Qwen на A10G справляется хуже —
-# слабее на длинных контекстах и многомерной аналитике.
-#
-# Spawn-pattern такой же как у Transcriptor.run_llm: app.py делает
-# .spawn() и сразу возвращает job_id фронту.
-
-GEMINI_MODEL = "gemini-2.5-pro"
-GEMINI_ENDPOINT = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-)
-
-
-@app.function(
-    image=web_image,            # тот же лёгкий CPU образ что и flask_app
-    secrets=[hf_secret],        # GEMINI_API_KEY лежит в общем секрете
-    timeout=600,                # до двух вызовов Gemini Pro (повтор при MAX_TOKENS)
-    scaledown_window=60,
-    min_containers=0,
-)
-def gemini_generate(prompt: str, max_output_tokens: int = 32768, temperature: float = 0.3) -> str:
-    """Вызов Gemini 2.5 Pro REST API. Возвращает сгенерированный текст.
-    Бросает RuntimeError с человекочитаемым сообщением при ошибке —
-    оно проходит через Modal FunctionCall и доедет до фронта.
-
-    maxOutputTokens у 2.5 Pro включает "thinking"-токены, а кириллица стоит
-    ~1.5 символа на токен: длинное саммари на 8000 токенах обрывалось на
-    полуслове. Поэтому thinking ограничен бюджетом, а при MAX_TOKENS —
-    один повтор с максимальным лимитом модели.
-    """
-    import os
-    import requests
-
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY not configured")
-
-    def call(limit: int) -> dict:
-        body = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": limit,
-                "thinkingConfig": {"thinkingBudget": 4096},
-            },
-        }
-        try:
-            return requests.post(GEMINI_ENDPOINT, params={"key": api_key}, json=body, timeout=280)
-        except requests.RequestException as e:
-            raise RuntimeError(f"gemini request failed: {e}") from e
-
-    resp = call(max(max_output_tokens, 32768))
-    if resp.status_code == 200:
-        cand0 = (resp.json().get("candidates") or [{}])[0]
-        if cand0.get("finishReason") == "MAX_TOKENS":
-            print("[gemini_generate] hit MAX_TOKENS — retrying with 65536", flush=True)
-            resp = call(65536)
-
-    if resp.status_code != 200:
-        # Gemini кладёт детали в JSON.error.message
-        try:
-            err = resp.json().get("error", {}).get("message") or resp.text[:300]
-        except Exception:
-            err = resp.text[:300]
-        raise RuntimeError(f"gemini {resp.status_code}: {err}")
-
-    data = resp.json()
-    candidates = data.get("candidates") or []
-    if not candidates:
-        # Скорее всего сработал safety filter — детали в promptFeedback
-        feedback = data.get("promptFeedback") or {}
-        raise RuntimeError(f"gemini: no candidates (feedback={feedback})")
-
-    cand = candidates[0]
-    # finishReason: STOP / MAX_TOKENS / SAFETY / RECITATION / OTHER
-    finish = cand.get("finishReason", "")
-    parts = (cand.get("content") or {}).get("parts") or []
-    text = "".join(p.get("text", "") for p in parts).strip()
-
-    if not text:
-        raise RuntimeError(f"gemini: empty response (finishReason={finish})")
-    if finish == "MAX_TOKENS":
-        print(f"[gemini_generate] still truncated at 65536 tokens ({len(text)} chars)", flush=True)
-
-    return text
-
-
 @app.function(
     image=soniox_image,
-    secrets=[hf_secret, soniox_secret],   # hf_secret несёт GEMINI_API_KEY для коррекции
+    secrets=[soniox_secret, openai_secret],
     timeout=3600,                          # 4ч запись: загрузка + ~5 мин у Soniox + коррекция
     scaledown_window=60,
     min_containers=0,
@@ -2208,7 +2073,7 @@ def transcribe_soniox(
     диаризации (владелец = SPEAKER_00), звонок с диаризацией, если собеседников
     может быть больше одного; дальше тот же фильтр эха и склейка, что в
     GPU-пайплайне (channels.py). Моно: одна сессия с диаризацией.
-    Потом Gemini-коррекция со словарём юзера (без Qwen-фоллбэка — нет GPU).
+    Потом OpenAI-коррекция со словарём юзера (без Qwen-фоллбэка — нет GPU).
     """
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
@@ -2306,16 +2171,16 @@ def transcribe_soniox(
         pp.start("ai_formatting")
         vocab_additions: list[dict] = []
         corrections: list[dict] = []
-        if os.environ.get("GEMINI_API_KEY", "").strip():
+        if os.environ.get("OPENAI_API_KEY", "").strip():
             try:
-                res = _gemini_correct_segments(merged, lang, vocab_learn.scope_hints(correction_hints, lang),
+                res = _openai_correct_segments(merged, lang, vocab_learn.scope_hints(correction_hints, lang),
                                                speakers_fixed=(mode == "dual"))
                 if res:
                     corrected, vocab_additions = res
                     corrections = _diff_corrections(merged, corrected)
                     merged = corrected
             except Exception as e:
-                print(f"[soniox] gemini correction failed, keeping raw: {e}", flush=True)
+                print(f"[soniox] openai correction failed, keeping raw: {e}", flush=True)
         merged = _merge_same_speaker(merged)
         pp.done("ai_formatting")
 
@@ -2417,45 +2282,15 @@ def _voice_relabel(track_path: str, segs: list[dict], k: int | None, first_index
 @app.function(
     image=web_image,
     secrets=[openai_secret],
-    timeout=900,                # OpenAI (до 600с) + возможный fallback на Gemini
+    timeout=660,
     scaledown_window=60,
     min_containers=0,
 )
 def openai_generate(prompt: str, model: str = "gpt-6-luna", max_output_tokens: int = 32768) -> str:
-    """Саммари/action items через OpenAI Responses API. Любая ошибка OpenAI →
-    тот же промпт в gemini_generate, чтобы юзер получил результат, а не ошибку.
+    """Саммари и задачи через OpenAI Responses API."""
+    from openai_text import generate_text
 
-    GPT-6 Luna выбрана по сравнению на реальном 54-мин звонке (tests/compare_summaries.py):
-    точнее Gemini 2.5 Pro по участникам и конкретике, в ~12 раз дешевле.
-    temperature не передаём — reasoning-модели её не принимают.
-    """
-    import os
-    import requests
-
-    try:
-        r = requests.post(
-            "https://api.openai.com/v1/responses", timeout=600,
-            headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY'].strip()}"},
-            json={"model": model, "input": prompt, "max_output_tokens": max_output_tokens},
-        )
-        if not r.ok:
-            raise RuntimeError(f"{model} {r.status_code}: {r.text[:300]}")
-        data = r.json()
-        text = "".join(
-            c.get("text", "")
-            for item in data.get("output", []) if item.get("type") == "message"
-            for c in item.get("content", []) if c.get("type") == "output_text"
-        ).strip()
-        if data.get("status") == "incomplete":
-            print(f"[openai_generate] incomplete: {data.get('incomplete_details')}", flush=True)
-        if not text:
-            raise RuntimeError(f"{model}: empty output (status={data.get('status')})")
-        u = data.get("usage") or {}
-        print(f"[openai_generate] {model} in={u.get('input_tokens')} out={u.get('output_tokens')}", flush=True)
-        return text
-    except Exception as e:
-        print(f"[openai_generate] {e} — falling back to Gemini", flush=True)
-        return gemini_generate.remote(prompt)
+    return generate_text(prompt, model=model, timeout=600, max_output_tokens=max_output_tokens)
 
 
 # ── Flask web endpoint ───────────────────────────────────────────

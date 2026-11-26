@@ -221,6 +221,13 @@ pub async fn sign_out(state: &AppState) {
     *state.token.lock().await = None;
 }
 
+/// Return a usable access token for best-effort requests that can be cancelled.
+pub async fn cached_access_token(state: &AppState) -> Option<String> {
+    state.session.lock().await.as_ref()
+        .filter(|session| session.expires_at > now())
+        .map(|session| session.access_token.clone())
+}
+
 /// Свежий access-токен; обновляет по refresh-токену за минуту до истечения.
 pub async fn access_token(state: &AppState) -> Result<String, String> {
     let mut guard = state.session.lock().await;

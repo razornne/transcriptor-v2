@@ -203,7 +203,7 @@ function Detail({ id }: { id: string }) {
 
       {rec.vocab_additions && rec.vocab_additions.length > 0 && (
         <section>
-          <h3>Gemini corrections learned</h3>
+          <h3>Vocabulary learned from corrections</h3>
           <p className="i-rv-muted">{rec.vocab_additions.map((v) => `${v.wrong} → ${v.right}`).join(" · ")}</p>
         </section>
       )}

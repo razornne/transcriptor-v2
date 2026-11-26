@@ -312,12 +312,15 @@ fn finish(
             }
             Ok(r) => {
                 let settings = state.settings();
-                let mut text = r.text.clone();
+                let mut text = r.text;
                 if settings.cleanup && text.split_whitespace().count() >= 3 {
                     overlay::emit(&app, "polishing", &text, "");
                     let t_clean = Instant::now();
-                    text = api::cleanup(&state, &text, &settings.language, a.target.as_deref()).await;
-                    crate::log!("[dictation] polish took {} ms", t_clean.elapsed().as_millis());
+                    let polished = api::cleanup(&state, &text, &settings.language, a.target.as_deref()).await;
+                    crate::log!("[dictation] polish took {} ms applied={}", t_clean.elapsed().as_millis(), polished.is_some());
+                    if let Some(polished) = polished {
+                        text = polished;
+                    }
                 }
                 *state.last_text.lock().unwrap() = text.clone();
                 let to_paste = text.clone();

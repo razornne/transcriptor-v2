@@ -1,6 +1,6 @@
 [package]
 name = "skriptly"
-version = "0.7.4"
+version = "0.7.5"
 description = "Skriptly — voice dictation for Windows"
 edition = "2021"
 

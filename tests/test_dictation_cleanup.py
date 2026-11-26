@@ -1,8 +1,9 @@
-"""Чистка диктовки (app.py): защита от отсебятины модели, выбор провайдера, запасная модель.
+"""Чистка диктовки (app.py): контекст, запрос к OpenAI и возврат исходного текста при сбое.
 Без сети: вызовы LLM подменяются. Запуск: venv/Scripts/python tests/test_dictation_cleanup.py"""
 import os
 import sys
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ["USE_MODAL"] = "true"  # иначе app.py тянет локальный Whisper
@@ -29,41 +30,36 @@ def test_wrapper_text_is_stripped():
     assert app._clean_model_output("<<<\nПривет.\n>>>") == "Привет."
 
 
-def test_falls_back_to_second_provider_and_passes_context():
-    calls = []
-
-    def fake(prompt, model, timeout=5.0, system=None, max_tokens=4096):
-        calls.append((model, prompt))
-        if model == "primary":
-            raise RuntimeError("gemini 402: prepayment credits are depleted")
-        return "Задачи: Wispr Flow."
-
-    orig = (app._llm_quick, app.DICTATION_CLEANUP_MODEL, app.DICTATION_CLEANUP_FALLBACK)
-    app._llm_quick, app.DICTATION_CLEANUP_MODEL, app.DICTATION_CLEANUP_FALLBACK = fake, "primary", "backup"
-    try:
+def test_openai_request_passes_dictation_context():
+    response = Mock(ok=True)
+    response.json.return_value = {"output": [
+        {"type": "reasoning"},
+        {"type": "message", "content": [{"type": "output_text", "text": "Задачи: Wispr Flow."}]},
+    ]}
+    with patch.dict(os.environ, {"OPENAI_API_KEY": "test"}), patch.object(
+        app.openai_text.requests, "post", return_value=response,
+    ) as post:
         out = app._dictation_cleanup("задачи виспрофлоу", ["Wispr Flow", "wispr flow", "Granola"], "Slack")
-    finally:
-        app._llm_quick, app.DICTATION_CLEANUP_MODEL, app.DICTATION_CLEANUP_FALLBACK = orig
     assert out == "Задачи: Wispr Flow."
-    assert [m for m, _ in calls] == ["primary", "backup"]
-    prompt = calls[1][1]
+    post.assert_called_once()
+    assert post.call_args.args[0] == "https://api.openai.com/v1/responses"
+    body = post.call_args.kwargs["json"]
+    assert body["model"] == app.DICTATION_CLEANUP_MODEL
+    assert body["store"] is False
+    assert body["instructions"] == app.DICTATION_CLEANUP_SYSTEM
+    prompt = body["input"]
     assert "Wispr Flow, Granola" in prompt  # дубли терминов без учёта регистра убраны
     assert "pasted into: Slack" in prompt and "задачи виспрофлоу" in prompt
 
 
-def test_provider_routing():
-    seen = {}
-    orig = (app._openai_quick, app._gemini_quick)
-    app._openai_quick = lambda *a, **k: seen.setdefault("openai", True) and "x"
-    app._gemini_quick = lambda *a, **k: seen.setdefault("gemini", True) and "x"
-    try:
-        app._llm_quick("p", "gpt-5.4-mini")
-        app._llm_quick("p", "gemini-2.5-flash")
-    finally:
-        app._openai_quick, app._gemini_quick = orig
-    assert seen == {"openai": True, "gemini": True}
-    assert app._gemini_thinking_off("gemini-2.5-flash") == {"thinkingBudget": 0}
-    assert app._gemini_thinking_off("gemini-3.8-flash") == {"thinkingLevel": "minimal"}
+def test_openai_error_returns_original_text_without_retry():
+    raw = "Задачи для следующего созвона"
+    with app.app.test_request_context(json={"text": raw}), patch.object(
+        app.openai_text, "quick_text", side_effect=RuntimeError("OpenAI HTTP 503"),
+    ) as request_openai:
+        result = app.dictation_cleanup_endpoint().get_json()
+    assert result == {"text": raw, "cleaned": False}
+    request_openai.assert_called_once()
 
 
 if __name__ == "__main__":

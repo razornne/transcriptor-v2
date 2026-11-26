@@ -23,6 +23,8 @@ pub struct LiveToken {
 /// Ключ выдаётся на час; берём новый заранее, чтобы не упереться в истечение
 /// прямо на открытии сокета.
 const TOKEN_TTL: Duration = Duration::from_secs(45 * 60);
+const CLEANUP_BUDGET: Duration = Duration::from_secs(2);
+const CLEANUP_MAX_CHARS: usize = 8000; // The server only polishes inputs up to this length.
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -49,6 +51,16 @@ async fn post(state: &AppState, path: &str, body: Value, timeout: Duration) -> R
     let token = auth::access_token(state).await.map_err(|e| {
         if e == "not signed in" { ApiError::NotSignedIn } else { ApiError::Other(e) }
     })?;
+    post_with_token(state, &token, path, body, timeout).await
+}
+
+async fn post_with_token(
+    state: &AppState,
+    token: &str,
+    path: &str,
+    body: Value,
+    timeout: Duration,
+) -> Result<reqwest::Response, ApiError> {
     state
         .http
         .post(format!("{API_BASE}{path}"))
@@ -125,7 +137,6 @@ pub fn dictation_exhausted(v: &Value) -> bool {
     }
 }
 
-/// Чистка текста LLM. Любая ошибка → исходный текст (вставка важнее полировки).
 /// «Вставили → юзер поправил»: сервер найдёт пары для личного словаря. Тихо, без повторов.
 /// Возвращает выученные пары (было → стало); пусто, если правка не про термины.
 pub async fn learn(state: &AppState, original: &str, edited: &str, language: &str) -> Result<Vec<(String, String)>, ApiError> {
@@ -151,25 +162,66 @@ pub async fn learn(state: &AppState, original: &str, edited: &str, language: &st
     Ok(pairs)
 }
 
-pub async fn cleanup(state: &AppState, text: &str, language: &str, app: Option<&str>) -> String {
-    let res = post(state, "/api/dictation/cleanup",
-                   json!({ "text": text, "language": language, "app": app.unwrap_or("") }),
-                   Duration::from_secs(9)).await;
-    match res {
-        Ok(r) if r.status().is_success() => r
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| text.to_string()),
-        Ok(r) => {
-            crate::log!("[cleanup] HTTP {}", r.status());
-            text.to_string()
+/// Try to polish the whole transcript within a single deadline, including auth and response decoding.
+pub async fn cleanup(state: &AppState, text: &str, language: &str, app: Option<&str>) -> Option<String> {
+    if text.chars().nth(CLEANUP_MAX_CHARS).is_some() {
+        return None;
+    }
+
+    #[derive(Deserialize)]
+    struct CleanupResponse {
+        text: String,
+        cleaned: bool,
+    }
+
+    let request = async {
+        // A timed-out polish must never interrupt rotation of the refresh token.
+        let Some(token) = auth::cached_access_token(state).await else {
+            return Ok(None);
+        };
+        let response = post_with_token(
+            state,
+            &token,
+            "/api/dictation/cleanup",
+            json!({ "text": text, "language": language, "app": app.unwrap_or("") }),
+            CLEANUP_BUDGET,
+        )
+        .await?
+        .error_for_status()
+        .map_err(|e| ApiError::Other(e.to_string()))?;
+        let body: CleanupResponse = response.json().await.map_err(|e| ApiError::Other(e.to_string()))?;
+        Ok::<_, ApiError>(body.cleaned.then_some(body.text).filter(|text| !text.trim().is_empty()))
+    };
+
+    match tokio::time::timeout(CLEANUP_BUDGET, request).await {
+        Ok(Ok(cleaned)) => cleaned,
+        Ok(Err(error)) => {
+            crate::log!("[cleanup] {error:?}, using the original transcript");
+            None
         }
-        Err(e) => {
-            crate::log!("[cleanup] {e:?}");
-            text.to_string()
+        Err(_) => {
+            crate::log!("[cleanup] deadline exceeded, using the original transcript");
+            None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    #[tokio::test]
+    async fn cleanup_deadline_includes_wait_for_session() {
+        let state = AppState::new(Store::new(std::env::temp_dir()));
+        let _session_guard = state.session.lock().await;
+
+        let result = tokio::time::timeout(
+            CLEANUP_BUDGET + Duration::from_secs(1),
+            cleanup(&state, "This is the original transcript.", "en", None),
+        )
+        .await;
+
+        assert_eq!(result.expect("cleanup must stop waiting for the session"), None);
     }
 }

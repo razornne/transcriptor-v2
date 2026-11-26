@@ -10,16 +10,15 @@
 Язык берётся из префикса имени файла (uk_clean.ogg → uk).
 Ключи — из .env в корне проекта: SONIOX_API (или SONIOX_API_KEY), DEEPGRAM_API_KEY.
 Системы:
-  skriptly     — задеплоенный пайплайн на Modal с боевыми настройками
-  soniox_async — Soniox stt-async-v5 (batch)
-  soniox_rt    — Soniox stt-rt-v5 (WebSocket, как будет в живом транскрипте)
+  skriptly     — резервный Whisper + pyannote на Modal
+  soniox_async — batch-модель и клиент, используемые в основном пайплайне
+  soniox_rt    — текущая модель Soniox real-time (WebSocket)
   deepgram     — Deepgram Nova-3 batch (если есть ключ)
 """
 import argparse
 import asyncio
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -30,12 +29,14 @@ from pathlib import Path
 import requests
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import soniox  # noqa: E402
 
 # $ за час аудио — для сравнения порядка величин. skriptly считается по
-# фактическому времени обработки (A10G ~$1.10/ч + коррекция Gemini Flash).
+# времени работы A10G (~$1.10/ч). Расходы на текстовую коррекцию здесь не измеряются.
 PRICE_PER_HOUR = {"soniox_async": 0.10, "soniox_rt": 0.12, "deepgram": 0.46}
 A10G_PER_HOUR = 1.10
-GEMINI_CORRECTION_PER_AUDIO_HOUR = 0.015
 
 
 def load_env() -> dict:
@@ -77,65 +78,13 @@ def skriptly(path: Path, lang: str) -> dict:
     wall = time.time() - t0
     words = [{"word": w, "speaker": s["speaker"]} for s in res["segments"] for w in s["text"].split()]
     cost = wall / 3600 * A10G_PER_HOUR
-    return {"words": words, "wall_s": wall, "cost_usd": cost, "per_hour_extra": GEMINI_CORRECTION_PER_AUDIO_HOUR}
-
-
-def _tokens_to_words(tokens: list[dict]) -> list[dict]:
-    """Soniox отдаёт суб-словные токены ("text" с ведущим пробелом = начало слова)."""
-    words, cur, spk = [], "", None
-    for t in tokens:
-        text = t.get("text", "")
-        if not text or (text.startswith("<") and text.endswith(">")):  # <end>, <fin> — служебные
-            continue
-        s = str(t.get("speaker", ""))
-        for piece in re.split(r"(\s+)", text):
-            if not piece:
-                continue
-            if piece.isspace():
-                if cur:
-                    words.append({"word": cur, "speaker": spk})
-                cur = ""
-                continue
-            if not cur:
-                spk = s
-            cur += piece
-    if cur:
-        words.append({"word": cur, "speaker": spk})
-    return words
-
-
-SONIOX_API = "https://api.soniox.com/v1"
+    return {"words": words, "wall_s": wall, "cost_usd": cost}
 
 
 def soniox_async(path: Path, lang: str) -> dict:
-    h = {"Authorization": f"Bearer {soniox_key()}"}
     t0 = time.time()
-    with open(path, "rb") as f:
-        r = requests.post(f"{SONIOX_API}/files", headers=h, files={"file": f}, timeout=300)
-    r.raise_for_status()
-    file_id = r.json()["id"]
-    tr_id = None
-    try:
-        r = requests.post(f"{SONIOX_API}/transcriptions", headers=h, timeout=60, json={
-            "model": "stt-async-v5", "file_id": file_id, "language_hints": [lang],
-            "enable_speaker_diarization": True, "enable_language_identification": True,
-        })
-        if not r.ok:
-            raise RuntimeError(f"soniox create {r.status_code}: {r.text[:300]}")
-        tr_id = r.json()["id"]
-        while True:
-            st = requests.get(f"{SONIOX_API}/transcriptions/{tr_id}", headers=h, timeout=30).json()
-            if st.get("status") == "completed":
-                break
-            if st.get("status") == "error":
-                raise RuntimeError(f"soniox: {st.get('error_message')}")
-            time.sleep(1.0)
-        tokens = requests.get(f"{SONIOX_API}/transcriptions/{tr_id}/transcript", headers=h, timeout=60).json()["tokens"]
-    finally:
-        if tr_id:
-            requests.delete(f"{SONIOX_API}/transcriptions/{tr_id}", headers=h, timeout=30)
-        requests.delete(f"{SONIOX_API}/files/{file_id}", headers=h, timeout=30)
-    return {"words": _tokens_to_words(tokens), "wall_s": time.time() - t0}
+    tokens = soniox.transcribe(soniox_key(), str(path), lang, diarize=True)
+    return {"words": soniox.tokens_to_words(tokens), "wall_s": time.time() - t0}
 
 
 def soniox_rt(path: Path, lang: str, speedup: float = 4.0) -> dict:
@@ -151,9 +100,10 @@ def soniox_rt(path: Path, lang: str, speedup: float = 4.0) -> dict:
         sent_at = {"end": None}
         # ping_interval=None: Soniox не отвечает на WS-пинги — клиент рвал сессию по таймауту
         async with websockets.connect("wss://stt-rt.soniox.com/transcribe-websocket", max_size=None,
+                                      additional_headers={"Authorization": f"Bearer {soniox_key()}"},
                                       ping_interval=None) as ws:
             await ws.send(json.dumps({
-                "api_key": soniox_key(), "model": "stt-rt-v5",
+                "model": soniox.MODEL_RT,
                 "audio_format": "pcm_s16le", "sample_rate": 16000, "num_channels": 1,
                 "language_hints": [lang], "enable_speaker_diarization": True,
                 "enable_language_identification": True,
@@ -185,7 +135,7 @@ def soniox_rt(path: Path, lang: str, speedup: float = 4.0) -> dict:
 
     t0 = time.time()
     out = asyncio.run(run())
-    return {"words": _tokens_to_words(out["tokens"]), "wall_s": time.time() - t0,
+    return {"words": soniox.tokens_to_words(out["tokens"]), "wall_s": time.time() - t0,
             "finalize_lag_s": out["lag"]}
 
 

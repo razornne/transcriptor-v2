@@ -23,6 +23,8 @@ from flask import Flask, render_template, jsonify, request, g, make_response, re
 from flask_cors import CORS
 from dotenv import load_dotenv
 
+import openai_text
+
 # ── Modal / Local mode switch ──────────────────────────────────
 load_dotenv()
 USE_MODAL = os.environ.get("USE_MODAL", "").lower() in ("1", "true", "yes")
@@ -413,9 +415,8 @@ GENERATE_TEMPLATES = {
     ),
 }
 
-# Шаблоны которые идут через Gemini 2.5 Pro (для качества аналитики).
-# Остальные (если появятся в будущем) — через локальный Qwen.
-GEMINI_TEMPLATES = {"summary", "actions"}
+# Шаблоны, которым передаём полный транскрипт при внешней генерации.
+OPENAI_TEMPLATES = {"summary", "actions"}
 
 # ── Privacy Mode: map-reduce промпты ────────────────────────────
 # gpt-oss-20b (privacy-путь) не тянет длинный контекст одним вызовом: eager
@@ -675,7 +676,7 @@ PRIVACY_MODE_ALLOWED_PLANS: set[str] = set()
 
 
 def _privacy_mode_active(profile: dict, effective_plan: str) -> bool:
-    """True if this user's transcription / generation should bypass Gemini.
+    """True if this user's transcription / generation should bypass external AI.
     Requires both the flag set AND the user actually being on a plan that
     offers Privacy Mode (defence-in-depth — UI gates too)."""
     if not profile.get("privacy_mode"):
@@ -990,7 +991,7 @@ def _add_minutes(user_id: str, minutes: float):
 
 # ── Personal vocabulary (auto-learned terminology) ───────────────
 #
-# Стратегия: Gemini correction возвращает список терминов которые он
+# Стратегия: OpenAI возвращает список терминов которые он
 # исправил (рдух → ADHD, → "Біллі Айліш" и т.п.). Сохраняем их в
 # user_profiles.vocabulary (JSONB). На следующей транскрипции топ-N
 # терминов идёт в initial_prompt Whisper'а — он распознаёт их с
@@ -1016,7 +1017,7 @@ def _get_user_vocabulary(user_id: str) -> list[dict]:
 def _save_vocabulary_additions(user_id: str, additions: list, language: str | None):
     """Добавляет/инкрементит термины в персональный словарь юзера.
 
-    additions — список пар {wrong, right} от Gemini correction (терпит и
+    additions — список пар {wrong, right} от коррекции OpenAI (терпит и
     голые строки для обратной совместимости со старыми in-flight джобами).
     Элемент словаря: {term(=right), wrong?, freq, lang, last_seen}.
 
@@ -1084,14 +1085,14 @@ def _build_vocab_prompt(vocab: list[dict]) -> str:
     return "Recurring terms in this user's recordings: " + ", ".join(terms) + "."
 
 
-VOCAB_HINTS_TOP = 20  # сколько пар wrong→right подаём в Gemini correction
+VOCAB_HINTS_TOP = 20  # сколько пар wrong→right подаём в коррекцию OpenAI
 
 def _build_correction_hints(vocab: list[dict]) -> str:
-    """Строит блок known corrections для Gemini из пар wrong→right.
+    """Строит блок known corrections для OpenAI из пар wrong→right.
 
     Формат: 'пожика → по ЖК; депутатська → дебіторська'. Берём только
     элементы где есть поле wrong, топ по freq. Передаётся в Modal как
-    correction_hints → Gemini контекстно применяет известные исправления.
+    correction_hints → OpenAI контекстно применяет известные исправления.
     """
     if not vocab:
         return ""
@@ -1214,7 +1215,7 @@ def job_status_endpoint(job_id):
                     _tracked_jobs.add(job_id)
                 except Exception as e:
                     print(f"[usage] tracking failed: {e}")
-            # Сохраняем persona vocabulary additions из Gemini correction
+            # Сохраняем persona vocabulary additions из коррекции OpenAI
             vocab_additions = result.get("vocab_additions") or []
             if vocab_additions:
                 lang = _job_language.get(job_id)
@@ -3096,15 +3097,7 @@ def _clean_title(raw: str) -> str:
 
 @app.route("/api/title", methods=["POST"])
 def title_endpoint():
-    """Осмысленное название записи (Gemini Flash из Flask, ~1 с, доли цента).
-
-    Body (JSON): text (транскрипт «спикер: реплика»), language (опционально).
-    Returns: {"title": "..."} или {"title": null} — тогда остаётся название по первым словам.
-
-    Раньше заголовки писал Qwen на GPU и поднимал контейнер ради каждой записи (≈ $0.06);
-    с Gemini Flash это ~$0.0005. Выключатель: env TITLE_LLM=off. В Privacy Mode текст
-    третьим лицам не уходит — заголовок не генерируем.
-    """
+    """Генерирует название через OpenAI. При сбое остаются первые слова транскрипта."""
     if os.environ.get("TITLE_LLM", "on").lower() in ("off", "0", "false"):
         return jsonify({"title": None})
     data = request.get_json(silent=True) or {}
@@ -3132,11 +3125,10 @@ def title_endpoint():
     }.get(language, "Write the title in the same language as the transcript.")
     prompt = TITLE_PROMPT.replace("{lang_hint}", lang_hint).replace("{excerpt}", _title_excerpt(text))
     try:
-        title = _clean_title(_gemini_quick(prompt, timeout=10.0))
+        title = _clean_title(openai_text.quick_text(prompt, timeout=10.0, max_output_tokens=96))
     except Exception as e:
         print(f"[title] failed: {e}", flush=True)
         return jsonify({"title": None})
-    print(f"[title] {title!r}", flush=True)
     return jsonify({"title": title or None})
 
 
@@ -3317,9 +3309,9 @@ def generate_endpoint():
     lang_hint = LANG_HINTS.get(language, LANG_HINT_DEFAULT)
 
     # Resolve Privacy Mode — when ON, route summary/actions through
-    # self-hosted LabGPTOSS20B instead of Gemini Pro.
+    # self-hosted LabGPTOSS20B instead of calling the external model.
     privacy_mode = False
-    if PRIVACY_MODE_ALLOWED_PLANS and SUPABASE_SERVICE_ROLE_KEY and g.user_id and template_name in GEMINI_TEMPLATES:
+    if PRIVACY_MODE_ALLOWED_PLANS and SUPABASE_SERVICE_ROLE_KEY and g.user_id and template_name in OPENAI_TEMPLATES:
         try:
             profile = _get_user_profile(g.user_id)
             eff_plan = _get_effective_plan(g.user_id, g.user_email, profile)
@@ -3327,16 +3319,16 @@ def generate_endpoint():
         except Exception as e:
             print(f"[privacy] generate resolve failed: {e}")
 
-    use_gemini = USE_MODAL and template_name in GEMINI_TEMPLATES and not privacy_mode
+    use_openai = USE_MODAL and template_name in OPENAI_TEMPLATES and not privacy_mode
 
-    # Gemini 2.5 Pro: контекст 2M токенов, влезает любой созвон без обрезки.
+    # OpenAI: передаём полный транскрипт для summary и actions.
     # Privacy (gpt-oss-20b): полный текст уходит в map-reduce (см. ниже).
     # Qwen 7B (legacy fallback) — режем до 12k символов, иначе деградирует.
-    text = full_text if use_gemini else full_text[:12000]
+    text = full_text if use_openai else full_text[:12000]
     # Детальность вывода + фокус (опционально, дефолт = базовое поведение)
     extras = _build_generate_extras(data.get("detail"), data.get("focus") or "")
 
-    # Privacy Mode path: self-hosted gpt-oss-20b on Modal L40S, no Gemini API
+    # Privacy Mode path: self-hosted gpt-oss-20b on Modal L40S, without an external API
     # call. Текст не вшивается в один промпт — generate_mapreduce сам режет
     # длинный транскрипт на окна (eager attention OOM'ится на длинном
     # контексте, ISS-1); короткий идёт одним вызовом как раньше.
@@ -3356,15 +3348,15 @@ def generate_endpoint():
 
     prompt = GENERATE_TEMPLATES[template_name].format(text=text, lang_hint=lang_hint, **extras)
 
-    # summary/actions: GPT-6 Luna (openai_generate, сам падает обратно на Gemini при ошибке)
-    if use_gemini:
+    # Summary and action items use the OpenAI worker.
+    if use_openai:
         try:
             call = _modal.Function.from_name("transcriptor-v2", "openai_generate").spawn(prompt)
         except Exception as e:
             return jsonify({"error": f"generate spawn failed: {e}"}), 502
         return jsonify({"job_id": JOB_PREFIX_GENERATE + call.object_id, "status": "queued"})
 
-    # Modal path с Qwen: для шаблонов вне GEMINI_TEMPLATES (сейчас не используется,
+    # Modal path с Qwen: для шаблонов вне OPENAI_TEMPLATES (сейчас не используется,
     # но оставлено на случай возврата лёгких шаблонов).
     if USE_MODAL:
         try:
@@ -3391,14 +3383,12 @@ def generate_endpoint():
 
 
 # ── Lab: model comparison harness ──────────────────────────────
-# Admin-only. Runs the same prompt through multiple LLMs in parallel,
-# returns side-by-side results so we can pick the best candidate for
-# Privacy Mode (Max + Team feature replacing Gemini with self-hosted).
+# Admin-only comparison of the hosted and self-hosted models.
 
 # mamaylm (LabMamayLM9B) удалён из деплоя 2026-06-10 — сравнение завершено,
 # для Privacy Mode выбран gpt-oss-20b. Вернуть: git history (modal_app.py).
 LAB_MODELS = {
-    "gemini":    {"label": "Gemini 2.5 Pro",                "modal_fn": ("gemini_generate", None)},
+    "openai":   {"label": "GPT-6 Luna",                    "modal_fn": ("openai_generate", None)},
     "gptoss20b": {"label": "gpt-oss-20b (L40S MXFP4)",      "modal_fn": ("LabGPTOSS20B",  "generate")},
 }
 
@@ -3468,7 +3458,7 @@ def lab_compare():
         try:
             if method is None:
                 fn = _modal.Function.from_name("transcriptor-v2", cls_or_fn)
-                call = fn.spawn(prompt, max_output_tokens=8000, temperature=0.3)
+                call = fn.spawn(prompt, max_output_tokens=8000)
             else:
                 cls = _modal.Cls.from_name("transcriptor-v2", cls_or_fn)
                 inst = cls()
@@ -3685,14 +3675,8 @@ def live_token_endpoint():
 # Звук диктовки идёт из приложения прямо в Soniox по ключу /api/live/token
 # (purpose=dictation). Сюда приходят только учёт секунд и (опционально) чистка текста.
 
-# Модель чистки: "gpt-…" → OpenAI, иначе Gemini. gpt-5.4-mini выбрана 2026-11-24 по
-# scripts/eval_dictation_cleanup.py: правит бренды, делает списки, не отвечает на просьбы, не выдумывает
-# имена (gpt-6-luna писала письмо вместо просьбы и придумывала имена, gpt-4.1-mini переписывала фразы).
-# Gemini Flash быстрее (~0.7 с против ~1.6 с), но в тот день у него кончились предоплаченные кредиты (402):
-# чистка молча вставляла сырой текст. Пополнить AI Studio → прогнать eval на gemini-3.x-flash → env.
-DICTATION_CLEANUP_MODEL = os.environ.get("DICTATION_CLEANUP_MODEL", "gpt-5.4-mini")
-DICTATION_CLEANUP_FALLBACK = os.environ.get("DICTATION_CLEANUP_FALLBACK", "gemini-2.5-flash")
-GEMINI_QUICK_MODEL = "gemini-2.5-flash"  # _gemini_quick по умолчанию (подсказки имён спикеров, заголовки)
+DICTATION_CLEANUP_MODEL = os.environ.get("DICTATION_CLEANUP_MODEL") or openai_text.QUICK_MODEL
+
 DICTATION_MAX_CHARS = 8000
 DICTATION_TERMS_TOP = 60
 
@@ -3737,74 +3721,6 @@ DICTATION_CLEANUP_USER = """User's terms (spell exactly like this when they occu
 >>>"""
 
 
-def _gemini_thinking_off(model: str) -> dict:
-    """2.5 выключает раздумья бюджетом 0, 3.x — уровнем minimal."""
-    return {"thinkingBudget": 0} if model.startswith("gemini-2.") else {"thinkingLevel": "minimal"}
-
-
-def _gemini_quick(prompt: str, timeout: float = 8.0, model: str | None = None, system: str | None = None,
-                  max_tokens: int = 4096) -> str:
-    """Короткий синхронный вызов Gemini из Flask (без Modal spawn): чистка диктовки
-    должна уложиться в ~1с, cold start отдельной функции её бы съел."""
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("GEMINI_API_KEY not set")
-    model = model or GEMINI_QUICK_MODEL
-    body: dict = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                  "generationConfig": {"temperature": 0.1, "maxOutputTokens": max_tokens,
-                                       "thinkingConfig": _gemini_thinking_off(model)}}
-    if system:
-        body["systemInstruction"] = {"parts": [{"text": system}]}
-    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                      params={"key": key}, timeout=timeout, json=body)
-    if not r.ok:
-        raise RuntimeError(f"gemini {r.status_code}: {r.text[:200]}")
-    cands = r.json().get("candidates") or []
-    parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
-    return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-
-
-_OPENAI_EFFORT: dict[str, str | None] = {}  # модель → какой reasoning.effort она приняла (None — без reasoning)
-
-
-def _openai_quick(prompt: str, timeout: float, model: str, system: str | None, max_tokens: int) -> str:
-    """Responses API без раздумий: для reasoning-моделей effort none/minimal (что примет модель),
-    gpt-4.x reasoning не принимает вовсе. Принятый вариант запоминаем — второй запрос без проб."""
-    key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("OPENAI_API_KEY not set")
-    tries = [_OPENAI_EFFORT[model]] if model in _OPENAI_EFFORT else (
-        [None] if model.startswith("gpt-4") else ["none", "minimal", None])
-    last = ""
-    for effort in tries:
-        body: dict = {"model": model, "input": prompt, "max_output_tokens": max_tokens}
-        if system:
-            body["instructions"] = system
-        if effort:
-            body["reasoning"] = {"effort": effort}
-        else:
-            body["temperature"] = 0.1
-        r = requests.post("https://api.openai.com/v1/responses", timeout=timeout, json=body,
-                          headers={"Authorization": f"Bearer {key}"})
-        if r.status_code == 400 and len(tries) > 1:
-            last = r.text[:200]
-            continue
-        if not r.ok:
-            raise RuntimeError(f"{model} {r.status_code}: {r.text[:200]}")
-        _OPENAI_EFFORT[model] = effort
-        data = r.json()
-        return "".join(c.get("text", "") for item in data.get("output", []) if item.get("type") == "message"
-                       for c in item.get("content", []) if c.get("type") == "output_text").strip()
-    raise RuntimeError(f"{model} 400: {last}")
-
-
-def _llm_quick(prompt: str, model: str, timeout: float = 5.0, system: str | None = None,
-               max_tokens: int = 4096) -> str:
-    if model.startswith("gpt-"):
-        return _openai_quick(prompt, timeout, model, system, max_tokens)
-    return _gemini_quick(prompt, timeout=timeout, model=model, system=system, max_tokens=max_tokens)
-
-
 def _letters(s: str) -> int:
     return sum(ch.isalnum() for ch in s)
 
@@ -3843,16 +3759,10 @@ def _dictation_cleanup(raw: str, terms: list[str], app_name: str = "", model: st
     prompt = (DICTATION_CLEANUP_USER.replace("{terms}", ", ".join(uniq[:DICTATION_TERMS_TOP]) or "(none)")
               .replace("{where}", where).replace("{text}", raw))
     max_tokens = max(1024, len(raw))
-    models = [model] if model else [DICTATION_CLEANUP_MODEL, DICTATION_CLEANUP_FALLBACK]
-    err: Exception | None = None
-    for m in [m for m in models if m]:
-        try:
-            return _clean_model_output(_llm_quick(prompt, m, timeout=timeout, system=DICTATION_CLEANUP_SYSTEM,
-                                                  max_tokens=max_tokens))
-        except Exception as e:  # кончились кредиты / 429 / сеть — пробуем запасную модель
-            print(f"[dictation] cleanup {m} failed: {str(e)[:160]}", flush=True)
-            err = e
-    raise err or RuntimeError("no cleanup model")
+    return _clean_model_output(openai_text.quick_text(
+        prompt, model or DICTATION_CLEANUP_MODEL, timeout=timeout,
+        instructions=DICTATION_CLEANUP_SYSTEM, max_output_tokens=max_tokens,
+    ))
 
 
 @app.route("/api/dictation/cleanup", methods=["POST"])
@@ -3896,7 +3806,7 @@ def dictation_cleanup_endpoint():
 def dictation_learn_endpoint():
     """Body: {original, edited, language?}. Приложение сравнило вставленный текст с тем, что юзер
     оставил в поле после правок; пары wrong→right (vocab_learn) идут в личный словарь так же, как
-    пары из Gemini-коррекции. Присланное не логируем и не храним, кроме найденных пар."""
+    пары из коррекции звонков. Присланное не логируем и не храним, кроме найденных пар."""
     import vocab_learn
     body = request.get_json(silent=True) or {}
     pairs = vocab_learn.pairs_from_edit(str(body.get("original") or ""), str(body.get("edited") or ""))
@@ -4046,7 +3956,7 @@ def speaker_names_endpoint():
     """Имена спикеров, которые прямо названы в разговоре (обращение, самопредставление).
     Body: {segments: [{speaker, start, text}]}. Returns {names: [{speaker, name, evidence, at}]}.
     Это ПОДСКАЗКИ: страница показывает цитату-доказательство, имя применяет только юзер.
-    Как и остальной AI — с тарифа Pro; в Privacy Mode текст не уходит в Gemini.
+    Как и остальной AI — с тарифа Pro; в Privacy Mode текст не уходит во внешний AI-сервис.
     Никогда не падает из-за LLM: в худшем случае пустой список."""
     import speaker_names as sn
 
@@ -4066,7 +3976,7 @@ def speaker_names_endpoint():
             print(f"[speaker-names] plan check failed: {e}", flush=True)
     t0 = time.time()
     try:
-        raw = _gemini_quick(sn.build_prompt(segments), timeout=40.0)
+        raw = openai_text.quick_text(sn.build_prompt(segments), timeout=40.0, max_output_tokens=4096)
         names = sn.parse_suggestions(raw, segments)
     except Exception as e:
         print(f"[speaker-names] failed: {e}", flush=True)
@@ -4156,7 +4066,7 @@ def transcribe_endpoint():
     # Plan limits check + best-quality gating + vocabulary fetch
     user_vocab_prompt = ""
     vocab_terms: list[str] = []  # правые формы словаря → context.terms у Soniox
-    correction_hints = ""  # пары wrong→right для Gemini correction
+    correction_hints = ""  # пары wrong→right для коррекции OpenAI
     if SUPABASE_SERVICE_ROLE_KEY and g.user_id:
         try:
             profile = _get_user_profile(g.user_id)
@@ -4174,7 +4084,7 @@ def transcribe_endpoint():
             # large-v3 остаётся только для FORCE_BEST_QUALITY_LANGUAGES (ниже).
             quality = "fast"
             # Personal vocabulary — у всех залогиненных юзеров.
-            # Правые формы → в Whisper prompt; пары wrong→right → в Gemini hints.
+            # Правые формы → в Whisper prompt; пары wrong→right → в подсказки коррекции.
             vocab_items = profile.get("vocabulary") or []
             if isinstance(vocab_items, list) and vocab_items:
                 user_vocab_prompt = _build_vocab_prompt(vocab_items)
@@ -4218,7 +4128,7 @@ def transcribe_endpoint():
             audio_bytes = audio_file.read()
             audio_ctype = audio_file.mimetype or ""
         progress_key = uuid.uuid4().hex  # уникальный ключ для modal.Dict прогресса
-        # Resolve Privacy Mode for this user — if on, Modal will skip Gemini
+        # Resolve Privacy Mode for this user — if on, Modal will skip external
         # correction entirely (falls back to local Qwen on the same GPU)
         privacy_mode = False
         try:

@@ -55,7 +55,7 @@ impl Default for Settings {
         Self {
             language: String::new(),
             languages: Vec::new(),
-            cleanup: true,
+            cleanup: false,
             mic: None,
             autostart: true,
             hotkey: crate::hotkey::DEFAULT_HOTKEY.to_vec(),

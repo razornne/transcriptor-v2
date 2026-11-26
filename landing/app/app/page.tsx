@@ -126,7 +126,7 @@ const DEMO_ENTRY: HistoryEntry = {
     { speaker: "SPEAKER_01", start: 10.1, end: 19.5, text: "Does it separate speakers automatically? No training needed?" },
     { speaker: "SPEAKER_00", start: 19.8, end: 31.2, text: "Exactly — Whisper plus pyannote diarization. About a minute for a 30-minute call. Try the tabs above." },
     { speaker: "SPEAKER_01", start: 31.5, end: 42.0, text: "And AI summary and action items just work out of the box?" },
-    { speaker: "SPEAKER_00", start: 42.3, end: 55.8, text: "All built in. Gemini processes the full transcript — no cutoffs. Pro also gives you unlimited dictation in the Windows app." },
+    { speaker: "SPEAKER_00", start: 42.3, end: 55.8, text: "OpenAI generates summaries and action items from the full transcript. Pro also gives you unlimited dictation in the Windows app." },
   ],
 };
 
@@ -475,7 +475,7 @@ export default function InkApp() {
     setStatus("");
     phCapture("transcription_completed", { segments: segments.length, language: lang });
     // Осмысленное название: сначала ставится заголовок из первых слов, через секунду его заменяет
-    // название от Gemini Flash (доли цента). Если юзер успел переименовать сам — не трогаем.
+    // название от OpenAI. Если юзер успел переименовать сам, остаётся его название.
     void suggestTitle(segments, mine, lang).then((t) => {
       if (!t) return;
       const cur = entriesRef.current.find((e) => e.id === entry.id);
@@ -511,7 +511,7 @@ export default function InkApp() {
 
   const cookBlob = useCallback(async (
     blob: Blob, durationSec: number, sessionId: string | null = null,
-    archive: { recordingId?: string; source?: "record" | "upload"; micOwner?: boolean } = {},
+    archive: { recordingId?: string; source?: "record" | "upload" } = {},
   ) => {
     if (cooking) return;
     setCooking(true); setPipeline(null); closeSbMobile(); setStatusKind("info"); setStatus("uploading…");
@@ -541,13 +541,14 @@ export default function InkApp() {
     const currentQuality = loadSettings().quality;
 
     try {
-      const segments = await transcribe(
+      const source = archive.source ?? (sessionId ? "record" : "upload");
+      const { segments, channelMode } = await transcribe(
         blob,
         {
           language, numSpeakers: speakers, durationSec, prompt: context,
           quality: currentQuality === "best" ? "best" : undefined,
           recordingId: archive.recordingId ?? crypto.randomUUID(),
-          source: archive.source ?? (sessionId ? "record" : "upload"),
+          source,
         },
         onProgress, token,
       );
@@ -556,7 +557,10 @@ export default function InkApp() {
         if (sessionId) void idbDeleteSession(sessionId);
         setRecover(null);
       } else {
-        await finishWithSegments(segments, language, { micOwner: archive.micOwner });
+        // With one requested speaker the backend can merge both channels into SPEAKER_00.
+        const micOwner = source === "record" && channelMode === "dual" && speakers !== "1"
+          && segments.some((segment) => segment.speaker === "SPEAKER_00");
+        await finishWithSegments(segments, language, { micOwner });
         if (sessionId) void idbDeleteSession(sessionId);
         setRecover(null);
         notify("Skriptly — transcript ready", "Your recording is processed and saved.");
@@ -623,7 +627,7 @@ export default function InkApp() {
       }
       if (rec) {
         const { blob, durationSec, stats } = await rec.stop();
-        void cookBlob(blob, durationSec, rec.sessionId, { recordingId: rec.recordingId, source: "record", micOwner: stats.hasSystemAudio });
+        void cookBlob(blob, durationSec, rec.sessionId, { recordingId: rec.recordingId, source: "record" });
         if (session?.user) {
           const { browser, os } = detectBrowserOS();
           phCapture("capture_stats", { ...stats, duration_sec: durationSec });

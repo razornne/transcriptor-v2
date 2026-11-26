@@ -124,7 +124,6 @@ modal secret create transcriptor-secrets `
   HF_TOKEN=hf_... `
   SUPABASE_URL=https://... `
   SUPABASE_SERVICE_ROLE_KEY=eyJ... `
-  GEMINI_API_KEY=AIza... `
   STRIPE_SECRET_KEY=sk_live_... `
   STRIPE_WEBHOOK_SECRET=whsec_... `
   STRIPE_PRO_MONTHLY_PRICE=price_... `
